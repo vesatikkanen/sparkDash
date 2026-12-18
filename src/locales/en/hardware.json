@@ -98,6 +98,7 @@
   "page.ollama": "Ollama default port",
   "page.tensorFold": "TensorFold default port",
   "page.infernix": "infernix default port",
+  "page.ds41": "ds41-serve default port (cluster launcher)",
   "page.add": "Add",
   "page.cancel": "Cancel",
   "page.presetLabel": "Presets:",

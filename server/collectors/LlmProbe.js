@@ -72,7 +72,7 @@ const TENSORFOLD_CACHED_PROMPT_COUNTERS = [
   "prefix_cache_hits_total",
 ];
 /** owned_by values that are exactly an engine's own name (each is also its backend type). */
-const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "infernix", "llama-swap"]);
+const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "ds41", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "infernix", "llama-swap"]);
 /** Current SGLang names first. Deprecated aliases still work but log a warning per hit. */
 const SGLANG_SERVER_INFO_PATHS = ["/server_info", "/get_server_info"];
 const SGLANG_MODEL_INFO_PATHS = ["/model_info", "/get_model_info"];
@@ -207,7 +207,7 @@ export class LlmProbe {
     this._nestedEngine = options.nestedEngine === true;
 
     // State
-    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | 'llama-swap' | null
+    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'ds41' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | 'llama-swap' | null
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
@@ -903,6 +903,7 @@ export class LlmProbe {
       this.backendType !== "pico" &&
       this.backendType !== "ignis" &&
       this.backendType !== "infernix" &&
+      this.backendType !== "ds41" &&
       this.backendType !== "llama-swap"
     ) {
       const slotUrl = `${this.baseUrl}/slots`;
@@ -1010,6 +1011,9 @@ export class LlmProbe {
       if (/^ignis$/i.test(ownedBy)) return "ignis";
       // infernix reports owned_by: "infernix" and serves its own infernix_* series on /metrics.
       if (/^infernix$/i.test(ownedBy)) return "infernix";
+      // ds41-serve (ds41-fast) reports owned_by: "ds41" and serves ds41_* series on /metrics.
+      // Checked before the ds4 substring below, which would otherwise claim "ds41".
+      if (/^ds41$/i.test(ownedBy)) return "ds41";
       // FreeToken reports owned_by: "FreeToken".
       if (/freetoken/i.test(ownedBy)) return "freetoken";
       // Radiance (native RDNA engine) reports owned_by: "radiance" and serves vLLM-format /metrics.
@@ -1017,6 +1021,7 @@ export class LlmProbe {
       // Ollama's OpenAI-compat /v1/models may report its own name.
       if (/^ollama$/i.test(ownedBy)) return "ollama";
     }
+    if (await this._probeIsDs41()) return "ds41";
     if (await this._probeIsDs4()) return "ds4";
     if (await this._probeIsSglang()) return "sglang";
     if (await this._probeIsExl3()) return "exl3";
@@ -1163,6 +1168,23 @@ export class LlmProbe {
   /** @param {string} body */
   static _metricsLookLikeDs4(body) {
     return /(?:^|\n)ds4_tokens_decoded_total(?:\{|\s)/m.test(String(body || ""));
+  }
+
+  /** True when Prometheus /metrics exposes ds41-serve (ds41-fast) series. */
+  async _probeIsDs41() {
+    try {
+      const res = await this._fetch(`${this.baseUrl}/metrics`);
+      if (!res.ok) return false;
+      const txt = await res.text();
+      return LlmProbe._metricsLookLikeDs41(txt);
+    } catch {
+      return false;
+    }
+  }
+
+  /** @param {string} body */
+  static _metricsLookLikeDs41(body) {
+    return /(?:^|\n)ds41_(?:emitted_tokens_total|prefill_tokens_total)(?:\{|\s)/m.test(String(body || ""));
   }
 
   /** True when Prometheus /metrics exposes q27-series (signalnine/q27 engine). */
@@ -1348,7 +1370,9 @@ export class LlmProbe {
     if (flareCard && this.backendType !== "ds4") {
       this.backendType = "flare";
     } else if (typeof owned === "string") {
-      if (/ds4/i.test(owned)) this.backendType = "ds4";
+      // ds41-serve reports owned_by "ds41"; checked before the ds4 substring, which would claim it.
+      if (/^ds41$/i.test(owned)) this.backendType = "ds41";
+      else if (/ds4/i.test(owned)) this.backendType = "ds4";
       else if (/sglang/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "sglang";
       } else if (/exl3/i.test(owned) && this.backendType !== "ds4") {
@@ -1571,6 +1595,7 @@ export class LlmProbe {
       this.backendType === "q27" ||
       this.backendType === "splash" ||
       this.backendType === "infernix" ||
+      this.backendType === "ds41" ||
       this.backendType === "sglang";
     if (wantsPrometheus) {
       try {
@@ -1578,6 +1603,12 @@ export class LlmProbe {
         if (metricsRes.ok) {
           const txt = await metricsRes.text();
           if (
+            this.backendType === "ds41" ||
+            LlmProbe._metricsLookLikeDs41(txt)
+          ) {
+            this.backendType = "ds41";
+            this._applyDs41Metrics(txt, dtSec);
+          } else if (
             this.backendType === "ds4" ||
             LlmProbe._metricsLookLikeDs4(txt)
           ) {
@@ -1620,7 +1651,7 @@ export class LlmProbe {
               }
             }
           }
-        } else if (this.backendType === "splash" || this.backendType === "infernix") {
+        } else if (this.backendType === "splash" || this.backendType === "infernix" || this.backendType === "ds41") {
           this._markUnmeasured(`metrics endpoint answered ${metricsRes.status}`);
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -1631,7 +1662,7 @@ export class LlmProbe {
           this.backendType = "vllm";
         }
       } catch {
-        if (this.backendType === "splash" || this.backendType === "infernix") {
+        if (this.backendType === "splash" || this.backendType === "infernix" || this.backendType === "ds41") {
           this._markUnmeasured("metrics request failed");
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -2480,6 +2511,139 @@ export class LlmProbe {
     this.e2eP95Seconds = e2eP95 == null ? null : Math.round(e2eP95 * 1000) / 1000;
     // infernix publishes no per-token latency series: ITL stays unreported, not 0.
     this.itlP95Seconds = null;
+  }
+
+  // ─── ds41-serve (ds41-fast) ────────────────────────────────────
+  /**
+   * Apply ds41-serve's Prometheus /metrics text. ds41-serve answers owned_by
+   * "ds41" on /v1/models and publishes its own ds41_* series: emitted output
+   * tokens, prompt tokens that ran through prefill, prompt tokens served from
+   * the parked prefix cache, slot / queue / KV-pool gauges and speculative
+   * decode counters. A series that is absent stays unreported, never 0.
+   * @param {string} txt
+   * @param {number} dtSec
+   */
+  _applyDs41Metrics(txt, dtSec) {
+    const gauge = (name) => {
+      const v = this._getPromMetric(txt, name);
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    };
+
+    // Scheduler gauges are read even when the token counters are missing: a
+    // partial scrape still says how busy the engine is.
+    const running = gauge("ds41_active_slots");
+    const slots = gauge("ds41_slots_total");
+    const waiting = gauge("ds41_queue_depth");
+    const kvUsed = gauge("ds41_kv_used_tokens");
+    const kvPool = gauge("ds41_kv_pool_tokens");
+    const drafted = gauge("ds41_draft_tokens_total");
+    const accepted = gauge("ds41_accepted_tokens_total");
+    const cacheHits = gauge("ds41_prefix_cache_hits");
+    const cacheMisses = gauge("ds41_prefix_cache_misses");
+    const steps = gauge("ds41_steps_total");
+
+    const emitted = gauge("ds41_emitted_tokens_total");
+    const prefill = gauge("ds41_prefill_tokens_total");
+    const cached = gauge("ds41_cached_tokens_total");
+    if (emitted == null || prefill == null) {
+      this._markUnmeasured("metrics had no ds41 token counters");
+      this.lastComputedPrefill = null;
+    } else {
+      // Cumulative totals become a rate only once a previous poll has seeded them (#326).
+      // A poll the metrics endpoint could not be reached for sets `_seedNext`: this
+      // sample may only re-seed every baseline, it must not report the unreachable
+      // window as one interval's work.
+      const reseed = this._seedNext === true;
+      this._seedNext = false;
+      if (reseed) {
+        this.lastPrefillKinds = null;
+        this.lastComputedPrefill = null;
+      }
+      const seeded = this._seedTokenCounts();
+      const deltaOut = emitted - this.lastTokenCounts.output;
+      this.lastTokenCounts.input = prefill;
+      this.lastTokenCounts.output = emitted;
+      this.totalOutputTokens = emitted;
+      // ds41 counts the prompt tokens it actually ran through prefill apart from
+      // the ones served from the parked prefix cache: that pair is the honest
+      // cached / computed split, and their ratio is the prefix-cache hit share.
+      this.totalPromptTokens = cached != null ? prefill + cached : prefill;
+      if (cached != null) this.totalCachedTokens = cached;
+      if (cached != null) {
+        this._setPrefillSplitRates(cached, prefill, dtSec);
+      } else {
+        this.cachedPrefillTps = null;
+        this.uncachedPrefillTps = null;
+        this.lastPrefillKinds = null;
+      }
+      if (seeded && !reseed && dtSec > 0 && dtSec < 10) {
+        this.generationTps = Math.max(0, Math.round((deltaOut / dtSec) * 100) / 100);
+        // The prefill counter advances only for prompt tokens that ran through
+        // prefill; over the poll window that is the prefill rate, cache hits excluded by name.
+        if (this.lastComputedPrefill != null) {
+          const dComputed = Math.max(0, prefill - this.lastComputedPrefill);
+          this._setPrefillTps(dComputed / dtSec, dComputed > 0);
+        } else {
+          this._setPrefillTps(0, false);
+        }
+      } else {
+        // Seeding or re-seeding: a measured idle, not an unknown rate.
+        this.generationTps = 0;
+        this._setPrefillTps(0, false);
+      }
+      this.lastComputedPrefill = prefill;
+      // An admitted request that has not emitted its first token yet is in prefill;
+      // the card shows "prefilling" instead of a zero rate.
+      this.prefillActive = running != null && running > 0 && deltaOut <= 0;
+      this.decodeActive = running != null && running > 0 && !this.prefillActive;
+    }
+
+    this.requestsRunning = running;
+    if (running != null) this.slotsActive = Math.round(running);
+    if (slots != null) this.slotsTotal = Math.round(slots);
+    this.requestsWaiting = waiting;
+    if (running != null && running > 0) {
+      if (this._runningSince == null) this._runningSince = Date.now();
+    } else {
+      this._runningSince = null;
+    }
+    this.inFlightSeconds =
+      this._runningSince == null
+        ? null
+        : Math.round((Date.now() - this._runningSince) / 100) / 10;
+
+    // KV occupancy: committed KV tokens of the active requests over the engine's pool capacity.
+    if (kvUsed != null && kvPool != null && kvPool > 0) {
+      const used = Math.min(kvPool, Math.max(0, kvUsed));
+      this.kvCacheUsage = Math.round((used / kvPool) * 10000) / 10000;
+      this.kvCacheTokens = Math.round(kvPool);
+      this.kvCacheTokensAvailable = Math.max(0, Math.round(kvPool - used));
+      this.kvCacheUsageBasis = "pool";
+    } else {
+      this.kvCacheUsage = null;
+      this._clearKvPool();
+    }
+
+    // Speculative decode: accepted drafts over drafted tokens (engine lifetime).
+    this.mtpDraftedTotal = drafted;
+    this.mtpAcceptedTotal = accepted;
+    this.mtpAcceptanceRate =
+      drafted != null && accepted != null && drafted > 0
+        ? Math.round((accepted / drafted) * 10000) / 10000
+        : null;
+
+    // Request-level prefix cache counters and engine steps.
+    this.prefixCacheHitsTotal = cacheHits;
+    this.prefixCacheQueriesTotal =
+      cacheHits != null && cacheMisses != null ? cacheHits + cacheMisses : null;
+    this.decodeRoundsTotal = steps;
+
+    // ds41-serve publishes no latency histograms and no preemption counter: those tiles stay unreported.
+    this.ttftP95Seconds = null;
+    this.ttftSeconds = null;
+    this.e2eP95Seconds = null;
+    this.itlP95Seconds = null;
+    this.preemptionsTotal = null;
   }
 
   /**

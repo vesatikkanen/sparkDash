@@ -23,6 +23,7 @@ for (const [ownedBy, backend] of [
   ["locals", "locals"],
   ["splash", "splash"],
   ["tensorfold", "tensorfold"],
+  ["ds41", "ds41"],
 ]) {
   test(`owned_by ${ownedBy} is classified as ${backend} without probing LM Studio or Ollama paths`, async () => {
     const requested = [];
